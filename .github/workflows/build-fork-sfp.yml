@@ -162,8 +162,9 @@ jobs:
         run: |
           set -euo pipefail
           export BUILD_KEY_APK_SEC="$RUNNER_TEMP/g100-signer/private-key.pem"
-          trap 'rm -f -- "$BUILD_KEY_APK_SEC"' EXIT
+          trap 'rm -f -- "$BUILD_KEY_APK_SEC" private-key.pem' EXIT
           test -s "$BUILD_KEY_APK_SEC"
+          install -m 0600 "$BUILD_KEY_APK_SEC" private-key.pem
           jobs=$(nproc)
           if (( jobs > 4 )); then jobs=4; fi
           # Reserve memory for the kernel linker and firmware compressors.
@@ -174,6 +175,7 @@ jobs:
             echo "::warning::Parallel build failed; re-running with -j1 V=s"
             make -j1 V=s BUILD_KEY_APK_SEC="$BUILD_KEY_APK_SEC"
           }
+          rm -f -- private-key.pem
           [[ ! -e private-key.pem && ! -L private-key.pem ]]
           env -u GITHUB_ACTIONS -u CI tools/g100s-17n3/stage-dual-release.sh "$RUNNER_TEMP/g100-out" "$FORK_APK_FP" || {
             echo "::warning::stage-dual-release.sh exited non-zero; collecting raw images"
@@ -185,10 +187,15 @@ jobs:
         if: always()
         run: |
           set -euo pipefail
-          rm -f -- "$RUNNER_TEMP/g100-signer/private-key.pem"
+          rm -f -- "$RUNNER_TEMP/g100-signer/private-key.pem" private-key.pem
           test ! -e "$RUNNER_TEMP/g100-signer/private-key.pem"
+          if [ ! -d "$RUNNER_TEMP/g100-out/release" ] && [ -d bin/targets/zte/zx279133 ]; then
+            mkdir -p "$RUNNER_TEMP/g100-out/release"
+            cp -a bin/targets/zte/zx279133/* "$RUNNER_TEMP/g100-out/release/" 2>/dev/null || true
+          fi
 
       - name: Upload pre-signing candidates for offline signing
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: istoreos-g100-sfp-fork-v3.0.5
