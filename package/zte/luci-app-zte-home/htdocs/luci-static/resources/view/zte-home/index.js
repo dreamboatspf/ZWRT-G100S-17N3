@@ -473,6 +473,23 @@ function buildPortSvg(kind, isUp, isGold) {
 		return svg;
 	}
 
+	if (kind === 'sfp') {
+		var sfpFrame = isUp ? '#0ea572' : 'url(#zwrt-chrome)';
+		var sfpStroke = isUp ? '#057a55' : '#919eb2';
+		var sfpLed = isUp ? '#15df8b' : '#96a3b4';
+		appendChildren(svg, [
+			svgEl('rect', { x: 4, y: 7, width: 56, height: 34, rx: 4, fill: sfpFrame, stroke: sfpStroke }),
+			svgEl('rect', { x: 7, y: 10, width: 50, height: 28, rx: 2, fill: '#1a2433' }),
+			svgEl('rect', { x: 11, y: 14, width: 18, height: 18, rx: 2, fill: '#0b1220', stroke: '#4d5d73', 'stroke-width': '1.4' }),
+			svgEl('rect', { x: 35, y: 14, width: 18, height: 18, rx: 2, fill: '#0b1220', stroke: '#4d5d73', 'stroke-width': '1.4' }),
+			svgEl('circle', { cx: 20, cy: 23, r: '4', fill: isUp ? '#2dd4bf' : '#3b4a5e' }),
+			svgEl('circle', { cx: 44, cy: 23, r: '4', fill: isUp ? '#2dd4bf' : '#3b4a5e' }),
+			svgEl('circle', { cx: 10, cy: 35, r: '1.8', fill: sfpLed }),
+			svgEl('circle', { cx: 54, cy: 35, r: '1.8', fill: sfpLed })
+		]);
+		return svg;
+	}
+
 	if (kind === 'usb') {
 		appendChildren(svg, [
 			svgEl('rect', { x: 5, y: 10, width: 54, height: 28, rx: 4, fill: 'url(#zwrt-chrome)', stroke: '#929fb3' }),
@@ -1597,35 +1614,64 @@ return view.extend({
 				}
 			];
 
+			var hasSfp = !!(d && d.npu && d.npu.sfp_combo === true);
+			var sfpActive = !!(d && d.npu && d.npu.sfp_active === true);
+			var sfpPresent = !!(d && d.npu && d.npu.sfp_present === true);
+
+			if (hasSfp) {
+				var l1 = byName.lan1 || rawPorts[1] || {};
+				var l1Up = l1.up === true;
+				var l1Sp = Number(l1.speed) || 0;
+				var sfpUp = sfpActive && l1Up;
+				list.push({
+					idx: list.length,
+					key: 'sfp',
+					label: 'SFP',
+					kind: 'sfp',
+					up: sfpUp,
+					isGold: false,
+					sub: sfpActive ? fmtPortSpeed(l1Sp, sfpUp) : (l1Up ? '复用中' : (sfpPresent ? '已插入' : '未连接')),
+					cap: '2.5G Combo',
+					speed: sfpActive ? l1Sp : 0,
+					duplex: sfpActive ? (l1.duplex || (sfpUp ? 'full' : '')) : '',
+					rx_bps: sfpActive ? l1.rx_bps : 0,
+					tx_bps: sfpActive ? l1.tx_bps : 0,
+					rx_bytes: sfpActive ? l1.rx_bytes : 0,
+					tx_bytes: sfpActive ? l1.tx_bytes : 0,
+					route: 'wan'
+				});
+			}
+
 			for (var n = 1; n <= 5; n++) {
 				var nm = 'lan' + n;
 				var rec = byName[nm] || rawPorts[n] || {};
-				var isUp = rec.up === true;
-				var sp = Number(rec.speed) || 0;
-				var cap = rec.cap || (n === 1 ? '2.5G' : '1G');
+				var comboMuted = (n === 1 && hasSfp && sfpActive);
+				var isUp = !comboMuted && rec.up === true;
+				var sp = comboMuted ? 0 : (Number(rec.speed) || 0);
+				var cap = rec.cap || (n === 1 ? (hasSfp ? '2.5G Combo' : '2.5G') : '1G');
 				var isGold = n === 1 && (String(cap).indexOf('2.5') >= 0 || sp >= 2500);
 				list.push({
-					idx: n,
+					idx: list.length,
 					key: nm,
 					label: 'LAN ' + n,
 					kind: 'rj45',
 					up: isUp,
 					isGold: isGold,
-					sub: fmtPortSpeed(sp, isUp),
+					sub: comboMuted ? '复用中' : fmtPortSpeed(sp, isUp),
 					cap: cap,
 					speed: sp,
-					duplex: rec.duplex || '',
-					rx_bps: rec.rx_bps,
-					tx_bps: rec.tx_bps,
-					rx_bytes: rec.rx_bytes,
-					tx_bytes: rec.tx_bytes,
+					duplex: comboMuted ? '' : (rec.duplex || ''),
+					rx_bps: comboMuted ? 0 : rec.rx_bps,
+					tx_bps: comboMuted ? 0 : rec.tx_bps,
+					rx_bytes: comboMuted ? 0 : rec.rx_bytes,
+					tx_bytes: comboMuted ? 0 : rec.tx_bytes,
 					route: 'wan'
 				});
 			}
 
 			var usbMounted = usb.mounted === true;
 			list.push({
-				idx: 6,
+				idx: list.length,
 				key: 'usb',
 				label: 'USB 3.0',
 				kind: 'usb',
@@ -1644,8 +1690,9 @@ return view.extend({
 			var list = getNormalizedPorts(d);
 			var netUpCount = 0;
 			var sigParts = [];
+			var hasSfpGrid = list.length > 7;
 			for (var i = 0; i < list.length; i++) {
-				if (i < 6 && list[i].up)
+				if (list[i].kind !== 'usb' && list[i].up)
 					netUpCount++;
 				sigParts.push(list[i].key + ':' + (list[i].up ? '1' : '0') + ':' + (list[i].isGold ? 'g' : '') + ':' + list[i].sub);
 			}
@@ -1656,6 +1703,7 @@ return view.extend({
 				return;
 			state.lastPortsSig = sig;
 
+			refs.portsGrid.className = hasSfpGrid ? 'ports has-sfp' : 'ports';
 			clearNode(refs.portsGrid);
 			for (var j = 0; j < list.length; j++) {
 				var pt = list[j];
@@ -1664,6 +1712,8 @@ return view.extend({
 					cls += ' off';
 				else if (pt.kind === 'pon')
 					cls += ' pon-up';
+				else if (pt.kind === 'sfp')
+					cls += ' sfp-up';
 				else if (pt.isGold)
 					cls += ' gold';
 
@@ -2755,10 +2805,11 @@ return view.extend({
 				ico = 'jack';
 				var plist = getNormalizedPorts(d);
 				var netPairs = [];
-				for (var pi = 0; pi < 6; pi++)
-					netPairs.push([ plist[pi].label, plist[pi].sub ]);
+				for (var pi = 0; pi < plist.length; pi++)
+					if (plist[pi].kind !== 'usb')
+						netPairs.push([ plist[pi].label, plist[pi].sub ]);
 				appendSection(refs.detailBody, '网络接口状态', netPairs);
-				var usbItem = plist[6];
+				var usbItem = plist[plist.length - 1];
 				appendSection(refs.detailBody, '外部存储接口', [
 					[ 'USB 3.0', usbItem.up ? ((usbItem.device || '已挂载') + (usbItem.mountpoint ? (' · ' + usbItem.mountpoint) : '')) : '未接入' ]
 				]);

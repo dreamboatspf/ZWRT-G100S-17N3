@@ -1177,6 +1177,14 @@ body.zwrt-home-active:not(.zwrt-theme) #view {
   grid-template-columns: repeat(7, minmax(0, 1fr));
 }
 
+.zwrt-home .ports.has-sfp {
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+}
+
+.zwrt-home .port.sfp-up b {
+  color: #0ea572;
+}
+
 .zwrt-home .apps {
   grid-template-columns: repeat(5, minmax(0, 1fr));
 }

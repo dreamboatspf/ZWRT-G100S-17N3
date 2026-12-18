@@ -371,6 +371,10 @@
 		zte,split-write;
 		zte,frame-gap-us = <12>;
 		phy-handle = <&rtl8221b>;
+		zte,sfp-mux-i2c = <&i2c_pca9535>;
+		zte,sfp-mux-addr = <0x22>;
+		zte,sfp-mux-reg = <0x03>;
+		zte,sfp-mux-bit = <1>;
 
 		ports {
 			#address-cells = <1>;
@@ -386,14 +390,14 @@
 				};
 			};
 
-			/* XMAC2: downstream FTTR mini-OLT (SFP cage), unsupported. */
+			/* XMAC2: downstream FTTR mini-OLT (UX3326S SC/APC BOSA), unsupported. */
 			port@2 {
 				reg = <2>;
 				phy-mode = "10gbase-r";
 				status = "disabled";
 			};
 
-			/* XMAC3: RTL8221B 2.5G RJ45 user port (lan1). */
+			/* XMAC3: 2.5G SFP / RTL8221B RJ45 Combo user port (lan1). */
 			zx201_lan: port@3 {
 				reg = <3>;
 				label = "lan1";

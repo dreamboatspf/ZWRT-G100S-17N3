@@ -346,6 +346,23 @@ static int rpc_zte_pon_home(struct ubus_context *ctx, struct ubus_object *obj,
 			blobmsg_add_u32(&g_rbuf, "zx279201_speed_mbps", (uint32_t)lan1->speed_mbps);
 		else
 			rpc_add_null(&g_rbuf, "zx279201_speed_mbps");
+		{
+			int sfd = open("/sys/devices/platform/soc/14f05000.spi/spi_master/spi1/spi1.0/sfp_combo",
+				       O_RDONLY | O_CLOEXEC);
+			if (sfd >= 0) {
+				char sbuf[128];
+				ssize_t sn = read(sfd, sbuf, sizeof(sbuf) - 1);
+				close(sfd);
+				if (sn > 0) {
+					sbuf[sn] = '\0';
+					if (!strstr(sbuf, "mode=none")) {
+						blobmsg_add_u8(&g_rbuf, "sfp_combo", 1);
+						blobmsg_add_u8(&g_rbuf, "sfp_active", strstr(sbuf, "active=sfp") != NULL ? 1 : 0);
+						blobmsg_add_u8(&g_rbuf, "sfp_present", strstr(sbuf, "present=1") != NULL ? 1 : 0);
+					}
+				}
+			}
+		}
 		blobmsg_close_table(&g_rbuf, tbl);
 	}
 

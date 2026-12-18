@@ -1,0 +1,577 @@
+--- a/drivers/mfd/zx279201.c
++++ b/drivers/mfd/zx279201.c
+@@ -7,6 +7,7 @@
+ #include <linux/delay.h>
+ #include <linux/device.h>
+ #include <linux/gpio/driver.h>
++#include <linux/i2c.h>
+ #include <linux/limits.h>
+ #include <linux/mdio.h>
+ #include <linux/miscdevice.h>
+@@ -154,6 +155,13 @@
+ MODULE_PARM_DESC(fttr_ctrl_en,
+ 		 "Allow opt-in FTTR laser enable and UX3326S reset via fttr_ctrl (default false; tx_disable=1 always allowed)");
+ 
++static char *sfp_combo = "auto";
++module_param(sfp_combo, charp, 0644);
++MODULE_PARM_DESC(sfp_combo,
++		 "2.5G SFP/RJ45 combo mode: auto (default), eth, sfp (2.5G), or sfp1g (1G)");
++
++extern void zx279133_companion_lan_set_sfp_state(bool active, bool link, int speed);
++
+ #define ZX201_IOC_READ	0x35
+ #define ZX201_IOC_WRITE	0x36
+ 
+@@ -1603,6 +1611,39 @@
+ 	return ret;
+ }
+ 
++struct zx201_bus {
++	struct spi_device *spi;
++	struct regmap *regmap;
++	struct device_node *rj45_phy_np;
++	struct notifier_block netdev_nb;
++	struct work_struct rj45_sync_work;
++	struct mutex rj45_lock;
++	phy_interface_t rj45_cur_iface;
++	int rj45_cur_speed;
++	int rj45_cur_duplex;
++	bool rj45_cur_sgmii_an;
++	atomic_t rj45_link_dropped;
++	u32 frame_gap_us;
++	bool split_write;
++	/* 2.5G SFP/RJ45 Combo mux (PCA9535 @ i2c-2 0x22 P1_1, single-bit RMW) */
++	struct i2c_adapter *sfp_mux_adap;
++	u32 sfp_mux_addr;
++	u32 sfp_mux_reg;
++	u32 sfp_mux_bit;
++	struct delayed_work sfp_poll_work;
++	bool sfp_present;
++	bool sfp_present_cand;
++	u8 sfp_debounce_cnt;
++	bool sfp_active;
++	bool sfp_link_up;
++	bool sfp_speed_1g;
++	bool sfp_notified;
++	u8 sfp_mode; /* 0=auto, 1=eth, 2=sfp */
++	u8 sfp_retry_cnt;
++};
++
++static struct zx201_bus *zx201_combo_bus;
++
+ static ssize_t ethernet_links_show(struct device *dev,
+ 				   struct device_attribute *attr, char *buf)
+ {
+@@ -1638,6 +1679,18 @@
+ 		"innerport_status=%#x innerport_xmac0_link=%u rj45_xmac3_link=%u\n",
+ 		cpu_pll, !!(cpu_pll & BIT(0)), !!(cpu_pll & BIT(1)));
+ 
++	{
++		struct zx201_bus *cbus = READ_ONCE(zx201_combo_bus);
++
++		if (cbus && cbus->sfp_mux_adap && READ_ONCE(cbus->sfp_active)) {
++			bool xlk = !!(cpu_pll & BIT(1));
++			unsigned int spd = READ_ONCE(cbus->sfp_speed_1g) ? 1000U : 2500U;
++
++			return len + sysfs_emit_at(buf, len,
++				"rj45_link=%u rj45_speed_mbps=%u rj45_duplex=%s\n",
++				xlk ? 1U : 0U, xlk ? spd : 0U, xlk ? "full" : "unknown");
++		}
++	}
+ 	ret = zx201_rj45_phy_status(dev, &speed, &full_duplex);
+ 	if (ret < 0)
+ 		return len + sysfs_emit_at(buf, len, "rj45_phy_error=%d\n", ret);
+@@ -1676,6 +1729,73 @@
+ }
+ static DEVICE_ATTR_RO(ethernet_counters);
+ 
++static void zx201_sfp_parse_mode(const char *s, u8 *mode, bool *speed_1g)
++{
++	if (sysfs_streq(s, "eth")) {
++		*mode = 1;
++	} else if (sysfs_streq(s, "sfp1g")) {
++		*mode = 2;
++		*speed_1g = true;
++	} else if (sysfs_streq(s, "sfp")) {
++		*mode = 2;
++		*speed_1g = false;
++	} else {
++		*mode = 0;
++		*speed_1g = false;
++	}
++}
++
++static ssize_t sfp_combo_show(struct device *dev,
++			      struct device_attribute *attr, char *buf)
++{
++	struct zx201_bus *bus = READ_ONCE(zx201_combo_bus);
++	const char *mode_str;
++	bool present, active, link, spd1g;
++
++	if (!bus || !bus->sfp_mux_adap)
++		return sysfs_emit(buf, "mode=none active=eth present=0 link=0 speed=0\n");
++
++	mutex_lock(&bus->rj45_lock);
++	mode_str = bus->sfp_mode == 1 ? "eth" :
++		   (bus->sfp_mode == 2 ? (bus->sfp_speed_1g ? "sfp1g" : "sfp") : "auto");
++	present = bus->sfp_present;
++	active = bus->sfp_active;
++	link = bus->sfp_link_up;
++	spd1g = bus->sfp_speed_1g;
++	mutex_unlock(&bus->rj45_lock);
++
++	return sysfs_emit(buf, "mode=%s active=%s present=%u link=%u speed=%u\n",
++			  mode_str, active ? "sfp" : "eth",
++			  present ? 1U : 0U, link ? 1U : 0U,
++			  active ? (spd1g ? 1000U : 2500U) : 0U);
++}
++
++static ssize_t sfp_combo_store(struct device *dev,
++			       struct device_attribute *attr,
++			       const char *buf, size_t count)
++{
++	struct zx201_bus *bus = READ_ONCE(zx201_combo_bus);
++	u8 mode = 0;
++	bool spd1g = false;
++
++	if (!bus || !bus->sfp_mux_adap)
++		return -ENODEV;
++	if (!sysfs_streq(buf, "auto") && !sysfs_streq(buf, "eth") &&
++	    !sysfs_streq(buf, "sfp") && !sysfs_streq(buf, "sfp1g"))
++		return -EINVAL;
++
++	zx201_sfp_parse_mode(buf, &mode, &spd1g);
++	mutex_lock(&bus->rj45_lock);
++	bus->sfp_mode = mode;
++	bus->sfp_speed_1g = spd1g;
++	bus->sfp_retry_cnt = 0;
++	bus->sfp_notified = false;
++	mutex_unlock(&bus->rj45_lock);
++	mod_delayed_work(system_wq, &bus->sfp_poll_work, 0);
++	return count;
++}
++static DEVICE_ATTR_RW(sfp_combo);
++
+ static struct attribute *zx201_status_attrs[] = {
+ 	&dev_attr_ethernet_links.attr,
+ 	&dev_attr_ethernet_counters.attr,
+@@ -1686,6 +1806,7 @@
+ 	&dev_attr_miniolt_spi_stats.attr,
+ 	&dev_attr_fttr_status.attr,
+ 	&dev_attr_fttr_ctrl.attr,
++	&dev_attr_sfp_combo.attr,
+ 	NULL,
+ };
+ 
+@@ -1693,21 +1814,7 @@
+ 	.attrs = zx201_status_attrs,
+ };
+ 
+-struct zx201_bus {
+-	struct spi_device *spi;
+-	struct regmap *regmap;
+-	struct device_node *rj45_phy_np;
+-	struct notifier_block netdev_nb;
+-	struct work_struct rj45_sync_work;
+-	struct mutex rj45_lock;
+-	phy_interface_t rj45_cur_iface;
+-	int rj45_cur_speed;
+-	int rj45_cur_duplex;
+-	bool rj45_cur_sgmii_an;
+-	atomic_t rj45_link_dropped;
+-	u32 frame_gap_us;
+-	bool split_write;
+-};
++
+ 
+ /* The address and read data phases require separate chip-select cycles. */
+ static int zx201_reg_read(void *context, unsigned int reg, unsigned int *value)
+@@ -1914,7 +2021,7 @@
+ 	int speed, duplex, target_speed, target_duplex, ret;
+ 	bool link, sgmii_an, changed, dropped;
+ 
+-	if (!bus->rj45_phy_np)
++	if (!bus->rj45_phy_np || READ_ONCE(bus->sfp_active))
+ 		return;
+ 
+ 	phydev = of_phy_find_device(bus->rj45_phy_np);
+@@ -2037,12 +2144,186 @@
+ 	return NOTIFY_DONE;
+ }
+ 
++static int zx201_sfp_set_mux(struct zx201_bus *bus, bool enable_sfp)
++{
++	u8 reg = (u8)bus->sfp_mux_reg;
++	u8 val = 0, new_val;
++	u8 wbuf[2];
++	struct i2c_msg msgs[2] = {
++		{ .addr = bus->sfp_mux_addr, .flags = 0, .len = 1, .buf = &reg },
++		{ .addr = bus->sfp_mux_addr, .flags = I2C_M_RD, .len = 1, .buf = &val },
++	};
++	struct i2c_msg wmsg = {
++		.addr = bus->sfp_mux_addr, .flags = 0, .len = 2, .buf = wbuf,
++	};
++	int ret;
++
++	if (!bus->sfp_mux_adap || !bus->sfp_mux_addr)
++		return 0;
++	ret = i2c_transfer(bus->sfp_mux_adap, msgs, 2);
++	if (ret != 2)
++		return ret < 0 ? ret : -EIO;
++	new_val = enable_sfp ? (val | BIT(bus->sfp_mux_bit)) :
++			       (val & ~BIT(bus->sfp_mux_bit));
++	if (new_val == val)
++		return 0;
++	wbuf[0] = reg;
++	wbuf[1] = new_val;
++	ret = i2c_transfer(bus->sfp_mux_adap, &wmsg, 1);
++	return ret == 1 ? 0 : (ret < 0 ? ret : -EIO);
++}
++
++static bool zx201_sfp_notify_netdev(bool active, bool link, int speed)
++{
++	void (*fn)(bool, bool, int);
++
++	fn = symbol_get(zx279133_companion_lan_set_sfp_state);
++	if (!fn)
++		return false;
++	fn(active, link, speed);
++	symbol_put(zx279133_companion_lan_set_sfp_state);
++	return true;
++}
++
++static void zx201_sfp_poll_work_fn(struct work_struct *work)
++{
++	struct zx201_bus *bus = container_of(to_delayed_work(work),
++					     struct zx201_bus, sfp_poll_work);
++	unsigned int gpio_in = 0, status = 0;
++	bool raw_present, want_sfp, was_active, now_link = false, notify = false;
++	bool speed_1g, rearm = false;
++	phy_interface_t target_iface;
++	int target_speed, ret;
++
++	if (!regmap_read(bus->regmap, ZX201_GPIO_IN_REG, &gpio_in)) {
++		raw_present = !(gpio_in & BIT(ZX201_GPIO_PON_ABS_SFP));
++		if (raw_present == bus->sfp_present_cand) {
++			if (bus->sfp_debounce_cnt < 2)
++				bus->sfp_debounce_cnt++;
++			if (bus->sfp_debounce_cnt >= 2 &&
++			    bus->sfp_present != raw_present) {
++				bus->sfp_present = raw_present;
++				dev_info(&bus->spi->dev,
++					 "SFP module %s\n",
++					 raw_present ? "inserted" : "removed");
++			}
++		} else {
++			bus->sfp_present_cand = raw_present;
++			bus->sfp_debounce_cnt = 1;
++		}
++	}
++
++	mutex_lock(&bus->rj45_lock);
++	was_active = bus->sfp_active;
++	speed_1g = bus->sfp_speed_1g;
++	if (bus->sfp_mode == 1)
++		want_sfp = false;
++	else if (bus->sfp_mode == 2)
++		want_sfp = true;
++	else
++		want_sfp = bus->sfp_present;
++
++	target_iface = speed_1g ? PHY_INTERFACE_MODE_1000BASEX :
++				  PHY_INTERFACE_MODE_2500BASEX;
++	target_speed = speed_1g ? SPEED_1000 : SPEED_2500;
++
++	if (want_sfp) {
++		bool iface_changed = (bus->rj45_cur_iface != target_iface ||
++				      bus->rj45_cur_speed != target_speed);
++
++		if (!was_active || iface_changed) {
++			ret = zx201_sfp_set_mux(bus, true);
++			if (ret)
++				dev_warn(&bus->spi->dev,
++					 "SFP mux switch to SFP failed: %d\n", ret);
++			WRITE_ONCE(bus->sfp_active, true);
++			bus->sfp_retry_cnt = 0;
++			rearm = true;
++			bus->sfp_notified = false;
++			dev_info(&bus->spi->dev,
++				 "Combo port switched to SFP (%dMbps/%s)\n",
++				 target_speed, phy_modes(target_iface));
++		} else {
++			(void)zx201_sfp_set_mux(bus, true);
++		}
++
++		if (!regmap_read(bus->regmap, ZX201_INNERPORT_STATUS, &status))
++			now_link = !!(status & ZX201_INNERPORT_XMAC3_LINK);
++
++		if (!now_link && !rearm) {
++			bus->sfp_retry_cnt++;
++			if (bus->sfp_retry_cnt >= 16) {
++				bus->sfp_retry_cnt = 0;
++				rearm = true;
++			}
++		} else if (now_link) {
++			bus->sfp_retry_cnt = 0;
++		}
++
++		if (rearm) {
++			ret = zx201_configure_rj45_port(&bus->spi->dev,
++							bus->regmap,
++							target_iface,
++							target_speed,
++							DUPLEX_FULL,
++							false, false);
++			if (!ret) {
++				bus->rj45_cur_iface = target_iface;
++				bus->rj45_cur_speed = target_speed;
++				bus->rj45_cur_duplex = DUPLEX_FULL;
++				bus->rj45_cur_sgmii_an = false;
++			}
++			if (!regmap_read(bus->regmap, ZX201_INNERPORT_STATUS, &status))
++				now_link = !!(status & ZX201_INNERPORT_XMAC3_LINK);
++		}
++
++		if (now_link != bus->sfp_link_up) {
++			bus->sfp_link_up = now_link;
++			bus->sfp_notified = false;
++		}
++		notify = !bus->sfp_notified;
++	} else if (was_active) {
++		WRITE_ONCE(bus->sfp_active, false);
++		bus->sfp_link_up = false;
++		bus->sfp_retry_cnt = 0;
++		ret = zx201_sfp_set_mux(bus, false);
++		if (ret)
++			dev_warn(&bus->spi->dev,
++				 "SFP mux switch to RJ45 failed: %d\n", ret);
++		atomic_set(&bus->rj45_link_dropped, 1);
++		bus->sfp_notified = false;
++		notify = true;
++		dev_info(&bus->spi->dev, "Combo port switched to RJ45 (lan1)\n");
++	} else if (!bus->sfp_notified) {
++		notify = true;
++	}
++	mutex_unlock(&bus->rj45_lock);
++
++	if (notify && zx201_sfp_notify_netdev(want_sfp, now_link, target_speed)) {
++		mutex_lock(&bus->rj45_lock);
++		bus->sfp_notified = true;
++		mutex_unlock(&bus->rj45_lock);
++	}
++	if (!want_sfp && was_active)
++		schedule_work(&bus->rj45_sync_work);
++
++	schedule_delayed_work(&bus->sfp_poll_work, msecs_to_jiffies(250));
++}
++
++static void zx201_put_sfp_mux(void *data)
++{
++	i2c_put_adapter(data);
++}
++
+ static void zx201_cleanup_rj45_notifier(void *context)
+ {
+ 	struct zx201_bus *bus = context;
+ 
+ 	if (bus->netdev_nb.notifier_call)
+ 		unregister_netdevice_notifier(&bus->netdev_nb);
++	if (READ_ONCE(zx201_combo_bus) == bus)
++		WRITE_ONCE(zx201_combo_bus, NULL);
++	cancel_delayed_work_sync(&bus->sfp_poll_work);
+ 	cancel_work_sync(&bus->rj45_sync_work);
+ 	of_node_put(bus->rj45_phy_np);
+ 	bus->rj45_phy_np = NULL;
+@@ -2063,11 +2344,35 @@
+ 	bus->spi = spi;
+ 	mutex_init(&bus->rj45_lock);
+ 	INIT_WORK(&bus->rj45_sync_work, zx201_rj45_sync_work_fn);
++	INIT_DELAYED_WORK(&bus->sfp_poll_work, zx201_sfp_poll_work_fn);
+ 	bus->split_write = of_property_read_bool(spi->dev.of_node, "zte,split-write");
+ 	of_property_read_u32(spi->dev.of_node, "zte,frame-gap-us", &bus->frame_gap_us);
+ 	if (bus->frame_gap_us > 1000)
+ 		bus->frame_gap_us = 1000;
+ 
++	{
++		struct device_node *mux_np;
++
++		mux_np = of_parse_phandle(spi->dev.of_node, "zte,sfp-mux-i2c", 0);
++		if (mux_np) {
++			bus->sfp_mux_adap = of_find_i2c_adapter_by_node(mux_np);
++			of_node_put(mux_np);
++			if (!bus->sfp_mux_adap)
++				return dev_err_probe(&spi->dev, -EPROBE_DEFER,
++						     "waiting for SFP mux I2C adapter\n");
++			ret = devm_add_action_or_reset(&spi->dev, zx201_put_sfp_mux,
++						       bus->sfp_mux_adap);
++			if (ret)
++				return ret;
++			bus->sfp_mux_addr = 0x22;
++			bus->sfp_mux_reg = 0x03;
++			bus->sfp_mux_bit = 1;
++			of_property_read_u32(spi->dev.of_node, "zte,sfp-mux-addr", &bus->sfp_mux_addr);
++			of_property_read_u32(spi->dev.of_node, "zte,sfp-mux-reg", &bus->sfp_mux_reg);
++			of_property_read_u32(spi->dev.of_node, "zte,sfp-mux-bit", &bus->sfp_mux_bit);
++			zx201_sfp_parse_mode(sfp_combo, &bus->sfp_mode, &bus->sfp_speed_1g);
++		}
++	}
+ 	regmap = devm_regmap_init(&spi->dev, NULL, bus, &zx201_regmap_config);
+ 	if (IS_ERR(regmap))
+ 		return dev_err_probe(&spi->dev, PTR_ERR(regmap), "regmap setup failed\n");
+@@ -2167,6 +2472,16 @@
+ 	if (ret)
+ 		dev_warn(&spi->dev, "failed to expose companion status: %d\n", ret);
+ 
++	if (bus->sfp_mux_adap) {
++		WRITE_ONCE(zx201_combo_bus, bus);
++		schedule_delayed_work(&bus->sfp_poll_work, msecs_to_jiffies(250));
++		dev_info(&spi->dev,
++			 "SFP/RJ45 combo enabled (mux i2c-%d @ 0x%02x reg 0x%02x bit %u, mode=%s)\n",
++			 i2c_adapter_id(bus->sfp_mux_adap),
++			 bus->sfp_mux_addr, bus->sfp_mux_reg,
++			 bus->sfp_mux_bit, sfp_combo);
++	}
++
+ 	return 0;
+ }
+ 
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -3319,12 +3319,58 @@
+ 	return zx279133_start_xmit_common(skb, eth->ndev, ndev, 0);
+ }
+ 
++static struct net_device *zx279133_sfp_ndev;
++static bool zx279133_sfp_active;
++static bool zx279133_sfp_link;
++static int zx279133_sfp_speed = SPEED_2500;
++
++void zx279133_companion_lan_set_sfp_state(bool active, bool link, int speed)
++{
++	struct net_device *ndev;
++	struct zx279133_eth *eth;
++	bool was_up, now_up;
++
++	WRITE_ONCE(zx279133_sfp_active, active);
++	WRITE_ONCE(zx279133_sfp_link, link);
++	WRITE_ONCE(zx279133_sfp_speed, speed > 0 ? speed : SPEED_2500);
++
++	rtnl_lock();
++	ndev = READ_ONCE(zx279133_sfp_ndev);
++	if (!ndev || !netif_running(ndev)) {
++		rtnl_unlock();
++		return;
++	}
++	eth = *(struct zx279133_eth **)netdev_priv(ndev);
++	was_up = netif_carrier_ok(ndev);
++	now_up = active ? link : (ndev->phydev ? !!ndev->phydev->link : false);
++	if (now_up) {
++		netif_carrier_on(ndev);
++		netif_tx_wake_all_queues(ndev);
++		if (!was_up)
++			netdev_info(ndev, "Link is Up - %dMbps/Full (%s)\n",
++				    active ? (speed > 0 ? speed : SPEED_2500) :
++					     (ndev->phydev ? ndev->phydev->speed : 0),
++				    active ? "SFP" : "RJ45");
++	} else {
++		netif_carrier_off(ndev);
++		if (was_up)
++			netdev_info(ndev, "Link is Down (%s)\n",
++				    active ? "SFP" : "RJ45");
++	}
++	if (was_up != now_up)
++		zx279133_wan_port_schedule_sync(eth);
++	rtnl_unlock();
++}
++EXPORT_SYMBOL_GPL(zx279133_companion_lan_set_sfp_state);
++
+ static void zx279133_companion_lan_adjust_link(struct net_device *ndev)
+ {
+ 	struct zx279133_eth *eth = *(struct zx279133_eth **)netdev_priv(ndev);
+ 	struct phy_device *phydev = ndev->phydev;
+ 	bool was_up;
+ 
++	if (READ_ONCE(zx279133_sfp_active))
++		return;
+ 	if (!phydev)
+ 		return;
+ 
+@@ -3398,6 +3445,10 @@
+ 	phy_start(ndev->phydev);
+ 	phy_start_aneg(ndev->phydev);
+ 	netif_tx_start_all_queues(ndev);
++	if (READ_ONCE(zx279133_sfp_active) && READ_ONCE(zx279133_sfp_link)) {
++		netif_carrier_on(ndev);
++		netif_tx_wake_all_queues(ndev);
++	}
+ 	return 0;
+ }
+ 
+@@ -3530,6 +3581,24 @@
+ static int zx279133_companion_lan_get_link_ksettings(struct net_device *ndev,
+ 						     struct ethtool_link_ksettings *cmd)
+ {
++	if (READ_ONCE(zx279133_sfp_active)) {
++		int sp = READ_ONCE(zx279133_sfp_speed);
++		bool lk = READ_ONCE(zx279133_sfp_link);
++
++		memset(&cmd->base, 0, sizeof(cmd->base));
++		linkmode_zero(cmd->link_modes.supported);
++		linkmode_zero(cmd->link_modes.advertising);
++		linkmode_zero(cmd->link_modes.lp_advertising);
++		linkmode_set_bit(ETHTOOL_LINK_MODE_FIBRE_BIT, cmd->link_modes.supported);
++		linkmode_set_bit(ETHTOOL_LINK_MODE_2500baseX_Full_BIT, cmd->link_modes.supported);
++		linkmode_set_bit(ETHTOOL_LINK_MODE_1000baseX_Full_BIT, cmd->link_modes.supported);
++		linkmode_set_bit(ETHTOOL_LINK_MODE_FIBRE_BIT, cmd->link_modes.advertising);
++		cmd->base.port = PORT_FIBRE;
++		cmd->base.autoneg = AUTONEG_DISABLE;
++		cmd->base.speed = lk ? sp : SPEED_UNKNOWN;
++		cmd->base.duplex = lk ? DUPLEX_FULL : DUPLEX_UNKNOWN;
++		return 0;
++	}
+ 	if (!ndev->phydev)
+ 		return -ENODEV;
+ 	return phy_ethtool_get_link_ksettings(ndev, cmd);
+@@ -3538,20 +3605,26 @@
+ static int zx279133_companion_lan_set_link_ksettings(struct net_device *ndev,
+ 						     const struct ethtool_link_ksettings *cmd)
+ {
++	if (READ_ONCE(zx279133_sfp_active))
++		return -EOPNOTSUPP;
+ 	if (!ndev->phydev)
+ 		return -ENODEV;
+ 	return phy_ethtool_set_link_ksettings(ndev, cmd);
+ }
+ 
+ static int zx279133_companion_lan_nway_reset(struct net_device *ndev)
+ {
++	if (READ_ONCE(zx279133_sfp_active))
++		return -EOPNOTSUPP;
+ 	if (!ndev->phydev)
+ 		return -ENODEV;
+ 	return phy_ethtool_nway_reset(ndev);
+ }
+ 
+ static u32 zx279133_companion_lan_get_link(struct net_device *ndev)
+ {
++	if (READ_ONCE(zx279133_sfp_active))
++		return READ_ONCE(zx279133_sfp_link) ? 1U : 0U;
+ 	return ndev->phydev ? ndev->phydev->link : 0;
+ }
+ 
+@@ -3593,6 +3666,7 @@
+ 	mutex_lock(&eth->datapath_lock);
+ 	zx279133_qos_forget_dev(eth, ndev);
+ 	mutex_unlock(&eth->datapath_lock);
++	WRITE_ONCE(zx279133_sfp_ndev, NULL);
+ 	RCU_INIT_POINTER(eth->companion_lan_ndev, NULL);
+ 	synchronize_net();
+ 	unregister_netdev(ndev);
+@@ -3655,6 +3729,7 @@
+ 	ret = register_netdev(ndev);
+ 	if (ret)
+ 		return ret;
++	WRITE_ONCE(zx279133_sfp_ndev, ndev);
+ 	rcu_assign_pointer(eth->companion_lan_ndev, ndev);
+ 	dev_info(eth->dev,
+ 		 "%s: companion 2.5G port registered (UNI57, 2500BASE-X)\n",
