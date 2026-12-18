@@ -1,0 +1,11 @@
+#!/bin/sh
+# Fork default branding: set hostname and SSH welcome message to FerroOS
+if [ -z "$(uci -q get system.@system[0].hostname)" ] || [ "$(uci -q get system.@system[0].hostname)" = "iStoreOS" ]; then
+	uci -q set system.@system[0].hostname='FerroOS'
+	uci -q commit system
+fi
+if [ -f /etc/profile.d/istoreos.sh ]; then
+	sed -i 's/Welcome to iStoreOS!/Welcome to FerroOS!/g' /etc/profile.d/istoreos.sh
+	sed -i '/istoreos\.com/d' /etc/profile.d/istoreos.sh
+fi
+exit 0
