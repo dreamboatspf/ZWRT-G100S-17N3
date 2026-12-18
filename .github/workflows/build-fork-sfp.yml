@@ -170,8 +170,10 @@ jobs:
           ram_jobs=$(awk '/^MemTotal:/ {print int($2 / 2200000)}' /proc/meminfo)
           if (( jobs > ram_jobs )); then jobs=$ram_jobs; fi
           if (( jobs < 1 )); then jobs=1; fi
-          make -j"$jobs" BUILD_KEY_APK_SEC="$BUILD_KEY_APK_SEC" ||
-            make -j1 BUILD_KEY_APK_SEC="$BUILD_KEY_APK_SEC"
+          make -j"$jobs" BUILD_KEY_APK_SEC="$BUILD_KEY_APK_SEC" || {
+            echo "::warning::Parallel build failed; re-running with -j1 V=s"
+            make -j1 V=s BUILD_KEY_APK_SEC="$BUILD_KEY_APK_SEC"
+          }
           [[ ! -e private-key.pem && ! -L private-key.pem ]]
           env -u GITHUB_ACTIONS -u CI tools/g100s-17n3/stage-dual-release.sh "$RUNNER_TEMP/g100-out" "$FORK_APK_FP" || {
             echo "::warning::stage-dual-release.sh exited non-zero; collecting raw images"

@@ -1,14 +1,15 @@
 --- a/drivers/mfd/zx279201.c
 +++ b/drivers/mfd/zx279201.c
-@@ -7,6 +7,7 @@
+@@ -7,6 +7,8 @@
  #include <linux/delay.h>
  #include <linux/device.h>
  #include <linux/gpio/driver.h>
 +#include <linux/i2c.h>
++#include <linux/jiffies.h>
  #include <linux/limits.h>
  #include <linux/mdio.h>
  #include <linux/miscdevice.h>
-@@ -154,6 +155,13 @@
+@@ -154,6 +156,13 @@
  MODULE_PARM_DESC(fttr_ctrl_en,
  		 "Allow opt-in FTTR laser enable and UX3326S reset via fttr_ctrl (default false; tx_disable=1 always allowed)");
  
@@ -22,7 +23,7 @@
  #define ZX201_IOC_READ	0x35
  #define ZX201_IOC_WRITE	0x36
  
-@@ -1603,6 +1611,39 @@
+@@ -1603,6 +1612,39 @@
  	return ret;
  }
  
@@ -62,7 +63,7 @@
  static ssize_t ethernet_links_show(struct device *dev,
  				   struct device_attribute *attr, char *buf)
  {
-@@ -1638,6 +1679,18 @@
+@@ -1638,6 +1680,18 @@
  		"innerport_status=%#x innerport_xmac0_link=%u rj45_xmac3_link=%u\n",
  		cpu_pll, !!(cpu_pll & BIT(0)), !!(cpu_pll & BIT(1)));
  
@@ -81,7 +82,7 @@
  	ret = zx201_rj45_phy_status(dev, &speed, &full_duplex);
  	if (ret < 0)
  		return len + sysfs_emit_at(buf, len, "rj45_phy_error=%d\n", ret);
-@@ -1676,6 +1729,73 @@
+@@ -1676,6 +1730,74 @@
  }
  static DEVICE_ATTR_RO(ethernet_counters);
  
@@ -147,7 +148,8 @@
 +	bus->sfp_retry_cnt = 0;
 +	bus->sfp_notified = false;
 +	mutex_unlock(&bus->rj45_lock);
-+	mod_delayed_work(system_wq, &bus->sfp_poll_work, 0);
++	cancel_delayed_work(&bus->sfp_poll_work);
++	schedule_delayed_work(&bus->sfp_poll_work, 0);
 +	return count;
 +}
 +static DEVICE_ATTR_RW(sfp_combo);
@@ -155,7 +157,7 @@
  static struct attribute *zx201_status_attrs[] = {
  	&dev_attr_ethernet_links.attr,
  	&dev_attr_ethernet_counters.attr,
-@@ -1686,6 +1806,7 @@
+@@ -1686,6 +1808,7 @@
  	&dev_attr_miniolt_spi_stats.attr,
  	&dev_attr_fttr_status.attr,
  	&dev_attr_fttr_ctrl.attr,
@@ -163,7 +165,7 @@
  	NULL,
  };
  
-@@ -1693,21 +1814,7 @@
+@@ -1693,21 +1816,7 @@
  	.attrs = zx201_status_attrs,
  };
  
@@ -186,7 +188,7 @@
  
  /* The address and read data phases require separate chip-select cycles. */
  static int zx201_reg_read(void *context, unsigned int reg, unsigned int *value)
-@@ -1914,7 +2021,7 @@
+@@ -1914,7 +2023,7 @@
  	int speed, duplex, target_speed, target_duplex, ret;
  	bool link, sgmii_an, changed, dropped;
  
@@ -195,7 +197,7 @@
  		return;
  
  	phydev = of_phy_find_device(bus->rj45_phy_np);
-@@ -2037,12 +2144,186 @@
+@@ -2037,12 +2146,186 @@
  	return NOTIFY_DONE;
  }
  
@@ -382,7 +384,7 @@
  	cancel_work_sync(&bus->rj45_sync_work);
  	of_node_put(bus->rj45_phy_np);
  	bus->rj45_phy_np = NULL;
-@@ -2063,11 +2344,35 @@
+@@ -2063,11 +2346,35 @@
  	bus->spi = spi;
  	mutex_init(&bus->rj45_lock);
  	INIT_WORK(&bus->rj45_sync_work, zx201_rj45_sync_work_fn);
@@ -418,7 +420,7 @@
  	regmap = devm_regmap_init(&spi->dev, NULL, bus, &zx201_regmap_config);
  	if (IS_ERR(regmap))
  		return dev_err_probe(&spi->dev, PTR_ERR(regmap), "regmap setup failed\n");
-@@ -2167,6 +2472,16 @@
+@@ -2167,6 +2474,16 @@
  	if (ret)
  		dev_warn(&spi->dev, "failed to expose companion status: %d\n", ret);
  
@@ -437,7 +439,15 @@
  
 --- a/drivers/net/ethernet/zte/zx279133-netdev.c
 +++ b/drivers/net/ethernet/zte/zx279133-netdev.c
-@@ -3319,12 +3319,58 @@
+@@ -11,6 +11,7 @@
+ #include <linux/io.h>
+ #include <linux/ip.h>
+ #include <linux/netdevice.h>
++#include <linux/rtnetlink.h>
+ #include <linux/of_mdio.h>
+ #include <linux/phy.h>
+ #include <linux/phylink.h>
+@@ -3319,12 +3319,60 @@
  	return zx279133_start_xmit_common(skb, eth->ndev, ndev, 0);
  }
  
@@ -445,6 +455,8 @@
 +static bool zx279133_sfp_active;
 +static bool zx279133_sfp_link;
 +static int zx279133_sfp_speed = SPEED_2500;
++
++void zx279133_companion_lan_set_sfp_state(bool active, bool link, int speed);
 +
 +void zx279133_companion_lan_set_sfp_state(bool active, bool link, int speed)
 +{
